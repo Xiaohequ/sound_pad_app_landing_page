@@ -1,0 +1,77 @@
+name: Build and Deploy Sound Pad Landing
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-sound-pad-landing
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ${{ secrets.REGISTRY_HOST }}
+  IMAGE_NAME: sound-pad-landing
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to private registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.REGISTRY_HOST }}
+          username: ${{ secrets.REGISTRY_USERNAME }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Generate image tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ secrets.REGISTRY_HOST }}/sound-pad-landing
+          tags: |
+            type=ref,event=branch
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Deploy to Oracle server
+        uses: appleboy/ssh-action@v1.2.0
+        env:
+          REGISTRY: ${{ secrets.REGISTRY_HOST }}
+          IMAGE_NAME: sound-pad-landing
+        with:
+          host: ${{ secrets.ORACLE_INSTANCE_IP }}
+          username: ubuntu
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          envs: REGISTRY,IMAGE_NAME
+          script: |
+            set -eu
+            IMAGE="$REGISTRY/$IMAGE_NAME:latest"
+            docker pull "$IMAGE"
+            docker rm -f sound-pad-landing 2>/dev/null || true
+            docker run -d \
+              --name sound-pad-landing \
+              --restart unless-stopped \
+              -p 8083:80 \
+              "$IMAGE"
+            for attempt in $(seq 1 20); do
+              health=$(docker inspect --format '{{.State.Health.Status}}' sound-pad-landing 2>/dev/null || true)
+              [ "$health" = healthy ] && exit 0
+              sleep 2
+            done
+            docker logs --tail 80 sound-pad-landing || true
+            exit 1
